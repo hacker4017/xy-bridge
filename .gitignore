@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+logs/
+*.log
+*.zip
+config/*.local.yaml
+.DS_Store
+.idea/
+.vscode/

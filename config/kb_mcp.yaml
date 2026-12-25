@@ -1,0 +1,70 @@
+# kb_mcp.yaml —— 知识库 MCP 服务器配置
+#
+# 改这个文件就能换知识库、换检索方式、换权限边界，不必改代码。
+# 路径用正斜杠或双反斜杠都行；Windows 下建议用双反斜杠。
+
+server:
+  name: xy-bridge
+  version: "1.0.2"
+  # 客户端连上时会收到这段说明（可选）
+  instructions: "本服务提供本地知识库的检索能力。先用 kb_search 找资料，需要原文时用 kb_get_doc 取全文。"
+
+# ---------------------------------------------------------------- 数据源
+# 每个数据源一条。type 可选：dir（扫目录）/ sqlite_fts（读已有 SQLite 全文库）/ http（远端接口）
+sources:
+  # ① 示例：本地目录（用项目自带的样例数据，开箱即跑）
+  - id: sample
+    type: dir
+    path: "{ROOT}/sample_data"
+    include: ["*.md", "*.txt", "*.json", "*.csv"]
+    description: "项目自带样例数据，用于开箱验证"
+    priority: 10
+
+  # ② 实战：对接现成的知识库全文库（SQLite FTS5）
+  # - id: kb_main
+  #   type: sqlite_fts
+  #   path: "D:/你的知识库/全文库.sqlite"
+  #   description: "AI 知识库全文库"
+  #   priority: 20
+
+  # ③ 实战：扫设备文档目录
+  # - id: device_docs
+  #   type: dir
+  #   path: "D:/你的设备文档目录"
+  #   include: ["*.docx", "*.pdf", "*.xlsx"]
+  #   exclude: ["~$*", "*.tmp", "**/node_modules/**"]
+  #   description: "设备文档库"
+  #   priority: 15
+
+  # ④ 实战：设备台账总索引（xlsx，会被当作文本抽取）
+  # - id: ledger
+  #   type: dir
+  #   path: "D:/你的台账目录"
+  #   include: ["*.xlsx"]
+  #   description: "设备台账"
+
+# ---------------------------------------------------------------- 检索
+retrieval:
+  # 打分器：keyword（BM25 倒排）/ exact（精确子串）
+  # vector 为预留扩展位：当前发布版未注入嵌入函数，配置里写 vector 会明确报错而非静默跳过
+  scorers: [keyword, exact]
+  top_k: 10                # 默认返回条数
+  max_candidates: 200      # 每个打分器最多取多少候选参与融合
+  min_score: 0.0           # 分数下限，0 表示不过滤
+  keyword_weight: 0.6      # keyword 权重
+  vector_weight: 0.4       # vector 权重（预留未启用，配置写了 vector 会明确报错）
+  exact_weight: 0.2        # exact 精确匹配权重（默认 0.2，可调整）
+  snippet_len: 220         # 片段长度（字符）
+  use_rrf: true            # true=加权 RRF 融合（只排名次，抗量纲差异）；false=加权求和
+  rrf_k: 60                # RRF 平滑常数
+
+# ---------------------------------------------------------------- 安全
+security:
+  # 路径边界（真实生效）：本地数据源必须在这些目录下，否则启动直接报错；留空则自动取全部数据源路径。
+  # 若配置 http 数据源，可在该条下加 headers: {Authorization: "Bearer ..."} 传认证头。
+  roots:
+    - "{ROOT}/sample_data"
+    # - "D:/你的知识库"
+  read_only: true          # true=只读服务（本项目默认，工具不提供任何写操作）
+  max_file_bytes: 5242880  # 单文件读取上限（5 MB）
+  allowed_extensions: [".txt", ".md", ".json", ".csv", ".py", ".yaml", ".yml", ".xlsx", ".docx", ".pdf", ".html", ".htm", ".log"]
