@@ -37,6 +37,7 @@ if __package__ in (None, ""):
     from src.kb_mcp_config import (  # type: ignore
         ConfigError, ServerConfig, default_config_path, load_config,
     )
+    from src.kb_mcp_governance import Governance  # type: ignore
     from src.kb_mcp_retrieval import (  # type: ignore
         ExactScorer, Hit, KeywordScorer, VectorScorer, rrf_fuse,
     )
@@ -45,6 +46,7 @@ else:
     from .kb_mcp_config import (
         ConfigError, ServerConfig, default_config_path, load_config,
     )
+    from .kb_mcp_governance import Governance
     from .kb_mcp_retrieval import (
         ExactScorer, Hit, KeywordScorer, VectorScorer, rrf_fuse,
     )
@@ -100,8 +102,11 @@ class KnowledgeBase:
     def __init__(self, cfg: ServerConfig) -> None:
         self.cfg = cfg
         self._docs: list[dict] | None = None
+        self._by_id: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._load_errors: list[str] = []
+        # 治理层（可选）：台账 / 别名表 / 密级上限；未配置时为 None，行为与旧版一致
+        self._gov: Governance | None = Governance(cfg.governance) if cfg.governance.enabled else None
         snip = cfg.retrieval.snippet_len
         self._scorers = {
             "keyword": KeywordScorer(snippet_len=snip),
@@ -125,6 +130,7 @@ class KnowledgeBase:
                 except Exception as e:
                     errors.append(f"数据源 {sc.id}({sc.type}) 加载失败：{type(e).__name__}: {e}")
             self._docs = docs
+            self._by_id = {str(d.get("doc_id", "")): d for d in docs}
             self._load_errors = errors
             self._built_at = time.time()
             return docs
@@ -132,6 +138,28 @@ class KnowledgeBase:
     @property
     def load_errors(self) -> list[str]:
         return list(self._load_errors)
+
+    # ---------- 治理：状态提示 / 密级过滤 / 别名扩展 ----------
+    def gov_check(self, doc: dict) -> tuple[bool, str]:
+        """按密级上限判断该文档能否返回。未配置治理时一律放行。"""
+        if self._gov is None:
+            return True, ""
+        ok, _, reason = self._gov.check(str(doc.get("path", "")))
+        return ok, reason
+
+    def gov_annotate(self, doc: dict) -> dict:
+        if self._gov is None:
+            return {}
+        return self._gov.annotate(str(doc.get("path", "")))
+
+    def gov_expand(self, query: str) -> tuple[str, dict | None]:
+        if self._gov is None:
+            return query, None
+        return self._gov.expand(query)
+
+    def doc_by_id(self, doc_id: str) -> dict | None:
+        self.docs()
+        return self._by_id.get(doc_id)
 
     # ---------- 检索 ----------
     def search(self, query: str, source_id: str | None = None, top_k: int | None = None,
@@ -194,6 +222,10 @@ class KnowledgeBase:
 
         if rc.min_score > 0:
             fused = [h for h in fused if h.score >= rc.min_score]
+        # 密级上限：超限或未登记（宁严勿漏）的命中先滤掉，再截断条数
+        if self._gov is not None and self.cfg.governance.security_max:
+            fused = [h for h in fused
+                     if self.gov_check(self._by_id.get(h.doc_id, {"path": h.path}))[0]]
         return fused[:k]
 
     def stats(self) -> dict:
@@ -207,7 +239,7 @@ class KnowledgeBase:
             ext = str(d.get("meta", {}).get("ext", "")) or "(无扩展名)"
             by_ext[ext] = by_ext.get(ext, 0) + 1
             total_bytes += int(d.get("meta", {}).get("size", 0) or 0)
-        return {
+        stats = {
             "文档总数": len(docs),
             "总字节": total_bytes,
             "按数据源": by_source,
@@ -223,6 +255,12 @@ class KnowledgeBase:
                 for s in self.cfg.sources
             ],
         }
+        if self._gov is not None:
+            g = self._gov.summary()
+            matched = sum(1 for d in docs if self._gov.check(str(d.get("path", "")))[1] is not None)
+            g["文档已登记台账"] = f"{matched}/{len(docs)}"
+            stats["治理"] = g
+        return stats
 
 
 # ================================================================ 工具层
@@ -234,7 +272,12 @@ def build_tools(kb: KnowledgeBase, cfg: ServerConfig) -> list[dict]:
             "description": (
                 "在配置的知识库中检索。按关键词打分（BM25）与精确子串两种方式检索并融合排序。"
                 "中文两字词可直接命中（内部按二元切分）。可按数据源过滤。"
-                "返回：命中列表，含文件路径、标题、片段、分数与命中方式。"
+                "配置了检索关键词别名表时，查询命中别名会把同组标准词/同义词补进检索，"
+                "并在返回的「别名扩展」里写明命中的别名编号与补充词。"
+                "每条结果附「治理信息」：密级、状态（现行/作废/待确认）、复核日期及提示"
+                "（待确认＝未复核；作废＝不作依据；复核超期＝超过复核期限）。"
+                "配置了密级上限时，超过上限或未登记密级的资料不返回。"
+                "返回：命中列表，含文件路径、标题、片段、分数、命中方式与治理信息。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -249,7 +292,12 @@ def build_tools(kb: KnowledgeBase, cfg: ServerConfig) -> list[dict]:
         },
         {
             "name": "kb_get_doc",
-            "description": "按 doc_id 取一篇文档的完整正文。kb_search 返回的 doc_id 可直接传回。",
+            "description": (
+                "按 doc_id 取一篇文档的完整正文。kb_search 返回的 doc_id 可直接传回。"
+                "返回里附「治理信息」（密级、状态、复核日期、提示）；"
+                "若该资料密级超过配置的密级上限或未登记密级（按宁严勿漏策略），"
+                "返回 DENIED_SECURITY 错误，不返回正文。"
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -265,7 +313,7 @@ def build_tools(kb: KnowledgeBase, cfg: ServerConfig) -> list[dict]:
         },
         {
             "name": "kb_stats",
-            "description": "返回知识库概况：文档总数、总字节、按数据源与类型的分布、启用的打分器、装载错误。",
+            "description": "返回知识库概况：文档总数、总字节、按数据源与类型的分布、启用的打分器、装载错误；配置了治理时附「治理」概况（台账行数、别名条数、密级上限、已登记篇数）。",
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
@@ -283,25 +331,50 @@ def call_tool(kb: KnowledgeBase, name: str, args: dict) -> Any:
         query = str(args.get("query") or "").strip()
         if not query:
             return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "query 不能为空"}}
+        expanded, alias_info = kb.gov_expand(query)
         hits = kb.search(
-            query,
+            expanded,
             source_id=str(args.get("source_id")) if args.get("source_id") else None,
             top_k=int(args["top_k"]) if args.get("top_k") else None,
             use_vector=bool(args.get("use_vector")),
         )
-        return {
+        results = []
+        for h in hits:
+            item = h.to_dict()
+            doc = kb.doc_by_id(h.doc_id) or {"path": h.path}
+            info = kb.gov_annotate(doc)
+            if info:
+                item["治理信息"] = info
+            results.append(item)
+        payload: dict[str, Any] = {
             "ok": True,
             "query": query,
-            "命中数": len(hits),
-            "结果": [h.to_dict() for h in hits],
+            "命中数": len(results),
+            "结果": results,
         }
+        if expanded != query:
+            payload["检索词"] = expanded
+        if alias_info is not None:
+            payload["别名扩展"] = alias_info
+        if kb._gov is not None and kb.cfg.governance.security_max:
+            payload["密级上限"] = kb.cfg.governance.security_max
+        return payload
 
     if name == "kb_get_doc":
         did = str(args.get("doc_id") or "")
-        for d in kb.docs():
-            if d.get("doc_id") == did:
-                return {"ok": True, "doc": d}
-        return {"ok": False, "error": {"code": "NOT_FOUND", "message": f"无此 doc_id：{did}"}}
+        d = kb.doc_by_id(did)
+        if d is None:
+            return {"ok": False, "error": {"code": "NOT_FOUND", "message": f"无此 doc_id：{did}"}}
+        allowed, reason = kb.gov_check(d)
+        if not allowed:
+            return {"ok": False, "error": {
+                "code": "DENIED_SECURITY",
+                "message": f"该资料不返回：{reason}"}}
+        out: dict[str, Any] = {"ok": True, "doc": d}
+        info = kb.gov_annotate(d)
+        if info:
+            out["治理信息"] = info
+        return out
 
     if name == "kb_list_sources":
         return {"ok": True, "数据源": kb.stats()["数据源"]}
@@ -615,8 +688,11 @@ def self_test(kb: KnowledgeBase) -> int:
     r = call_tool(kb, "kb_list_sources", {})
     chk("kb_list_sources", r.get("ok") is True and len(r.get("数据源", [])) > 0)
 
+    # 参与抽样/取全文的文档：跳过被密级上限拦下的（否则示例里被拦的那篇会让抽样误报）
+    allowed_docs = [d for d in docs if kb.gov_check(d)[0]] or docs
+
     if docs:
-        q = docs[0].get("title") or "测试"
+        q = allowed_docs[0].get("title") or "测试"
         try:
             r = call_tool(kb, "kb_search", {"query": q, "top_k": 3})
             chk("kb_search 命中", r.get("ok") is True, f"命中 {r.get('命中数', '?')} 条")
@@ -625,7 +701,7 @@ def self_test(kb: KnowledgeBase) -> int:
 
         # 两字中文词专项检查（本项目实战重点）：在前若干篇里找中文样本，避免首篇无中文误报
         cands: list[str] = []
-        for doc in docs[:20]:
+        for doc in allowed_docs[:20]:
             for field in ("title", "text"):
                 m = re.search(r"[\u4e00-\u9fff]{2}", str(doc.get(field, "")))
                 if m and m.group(0) not in cands:
@@ -653,7 +729,7 @@ def self_test(kb: KnowledgeBase) -> int:
         else:
             chk("两字中文词可命中", True, "库内无中文内容，跳过两字词检查")
 
-        r = call_tool(kb, "kb_get_doc", {"doc_id": docs[0]["doc_id"]})
+        r = call_tool(kb, "kb_get_doc", {"doc_id": allowed_docs[0]["doc_id"]})
         chk("kb_get_doc", r.get("ok") is True)
 
     r = call_tool(kb, "kb_unknown", {})
@@ -673,6 +749,67 @@ def self_test(kb: KnowledgeBase) -> int:
     wants_vector = "vector" in kb.cfg.retrieval.scorers
     chk("向量检索状态", (kb._vector.available if wants_vector else True),
         "已启用" if kb._vector.available else "未启用（预留扩展位，配置未启用）")
+
+    # 治理①：台账状态提示（未配置台账则跳过）
+    gov = kb._gov
+    if gov is None or gov.ledger is None:
+        chk("台账状态提示", True, "未配置台账，跳过")
+    else:
+        matched = sum(1 for d in docs if gov.ledger.lookup(str(d.get("path", ""))) is not None)
+        ok = gov.ledger.row_count > 0 and matched > 0
+        detail = f"台账 {gov.ledger.row_count} 行 / 已登记 {matched} 篇"
+        if ok and allowed_docs:
+            rr = call_tool(kb, "kb_search", {"query": str(allowed_docs[0].get("title") or "测试"), "top_k": 3})
+            res = rr.get("结果", [])
+            ok = bool(res) and all(
+                isinstance(x.get("治理信息"), dict) and "状态" in x["治理信息"] for x in res)
+            if res:
+                gi = res[0]["治理信息"]
+                detail += f"；首条 状态={gi.get('状态') or '?'} 提示={'；'.join(gi.get('提示') or []) or '无'}"
+        chk("台账状态提示", ok, detail)
+
+    # 治理②：别名扩展（未配置别名表则跳过）
+    if gov is None or gov.aliases is None:
+        chk("别名扩展", True, "未配置别名表，跳过")
+    elif not gov.aliases.rows:
+        chk("别名扩展", False, "别名表 0 条")
+    else:
+        row = next((r for r in gov.aliases.rows if len(r.terms) >= 2), None)
+        if row is None:
+            chk("别名扩展", True, "别名表只有标准词、没有同组别名，跳过")
+        else:
+            q = row.standard
+            rr = call_tool(kb, "kb_search", {"query": q, "top_k": 3})
+            exp = rr.get("别名扩展") or {}
+            ok = rr.get("ok") is True and bool(exp.get("补充词"))
+            chk("别名扩展", ok,
+                f"「{q}」→ 补充 {exp.get('补充词')}；命中 {rr.get('命中数', 0)} 条")
+
+    # 治理③：密级上限过滤（未配置上限则跳过）
+    if gov is None or not kb.cfg.governance.security_max:
+        chk("密级上限过滤", True, "未配置密级上限，跳过")
+    else:
+        lvl = kb.cfg.governance.security_max
+        blocked = [d for d in docs if not kb.gov_check(d)[0]]
+        allowed_levels = tuple(getattr(gov.ledger, "allowed_levels", ()) or ())
+        if blocked:
+            b = blocked[0]
+            rr = call_tool(kb, "kb_get_doc", {"doc_id": b.get("doc_id")})
+            code = (rr.get("error") or {}).get("code")
+            denied = rr.get("ok") is False and code == "DENIED_SECURITY"
+            title = str(b.get("title") or "").strip() or "测试"
+            sr = call_tool(kb, "kb_search", {"query": title, "top_k": 20})
+            res = sr.get("结果", [])
+            leaked = [x for x in res if x.get("doc_id") == b.get("doc_id")]
+            bad_lv = [x for x in res
+                      if (x.get("治理信息") or {}).get("密级", "") not in ("",) + allowed_levels]
+            ok = denied and not leaked and not bad_lv
+            chk("密级上限过滤", ok,
+                f"上限「{lvl}」，被拦 {len(blocked)} 篇；取受控件全文被拒={denied}（{code or '无错'}）；"
+                f"检索未带出受控件={not leaked}")
+        else:
+            ok = all(kb.gov_annotate(d).get("密级", "") in ("",) + allowed_levels for d in docs)
+            chk("密级上限过滤", ok, f"上限「{lvl}」，库内无超限资料（规则生效）")
 
     # 握手检查：未 initialize 直接 tools/list 应被拒
     fresh = MCPProtocol(kb, kb.cfg)
@@ -697,7 +834,11 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         print(f"[xy-bridge] 配置错误：{e}", file=sys.stderr)
         return 2
-    kb = KnowledgeBase(cfg)
+    try:
+        kb = KnowledgeBase(cfg)
+    except ConfigError as e:
+        print(f"[xy-bridge] 配置错误：{e}", file=sys.stderr)
+        return 2
     kb.audit = make_audit(cfg_path, args.client)
     if args.self_test:
         return self_test(kb)

@@ -5,9 +5,9 @@
 
 server:
   name: xy-bridge
-  version: "1.0.2"
+  version: "1.1.0"
   # 客户端连上时会收到这段说明（可选）
-  instructions: "本服务提供本地知识库的检索能力。先用 kb_search 找资料，需要原文时用 kb_get_doc 取全文。"
+  instructions: "本服务提供本地知识库的只读检索能力。先用 kb_search 找资料，需要原文时用 kb_get_doc 取全文。每条返回都带出处与「治理信息」（密级/状态/复核日期/提示）；状态待确认或未复核的资料，引用时请如实说明。"
 
 # ---------------------------------------------------------------- 数据源
 # 每个数据源一条。type 可选：dir（扫目录）/ sqlite_fts（读已有 SQLite 全文库）/ http（远端接口）
@@ -68,3 +68,32 @@ security:
   read_only: true          # true=只读服务（本项目默认，工具不提供任何写操作）
   max_file_bytes: 5242880  # 单文件读取上限（5 MB）
   allowed_extensions: [".txt", ".md", ".json", ".csv", ".py", ".yaml", ".yml", ".xlsx", ".docx", ".pdf", ".html", ".htm", ".log"]
+
+# ---------------------------------------------------------------- 治理（全部可选）
+# 不写这一段，服务行为与旧版完全一样。三项都能单独用，也可一起用：
+#   ① ledger 台账：给每条命中附「治理信息」——密级、状态（现行/作废/待确认）、复核日期与提示；
+#   ② alias_table 别名表：查询命中别名时，把同组标准词/同义词补进检索；
+#   ③ security_max 密级上限：超过上限或未登记密级的资料不返回（宁严勿漏）。
+governance:
+  # ① 资料总索引台账（xlsx 或 csv）：表头在前 12 行内自动找，列名可改（见 columns）
+  ledger: "{ROOT}/sample_data/资料总索引示例.xlsx"
+  ledger_sheet: "总索引"          # 留空＝取第一张有内容的表
+  # ② 检索关键词别名表（xlsx 或 csv）：表头自动找含「标准词」的那一行
+  alias_table: "{ROOT}/sample_data/检索关键词别名示例.xlsx"
+  alias_sheet: "关键词别名"
+  # ③ 密级上限：按 security_levels 从低到高的顺序，只返回不超过 security_max 的资料
+  security_max: "可共享"          # 留空＝不做密级过滤
+  security_levels: ["可共享", "受控"]   # 从低到高排；受控比可共享更严
+  unlisted_security: "deny"       # 台账里查不到的资料怎么办：deny=不返回（宁严勿漏）｜allow=返回但提示未登记
+  review_max_days: 365            # 复核日期超过多少天算超期（只提示，不拦截）
+  # 表头列名对不上你的表时，在这里改名（删掉某列名＝你的表里没有这列，就跳过该项）
+  columns:
+    path: "路径"
+    security: "密级"
+    status: "状态"
+    review: "复核日期"
+  alias_columns:
+    id: "编号"
+    standard: "标准词"
+    aliases: "别名/同义词（中文）"
+    other: "英文/缩写/符号写法"

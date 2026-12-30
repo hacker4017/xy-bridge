@@ -256,15 +256,45 @@ class SecurityConfig:
 
 
 @dataclass
+class GovernanceConfig:
+    """治理配置（全部可选；三项都不配时行为与旧版完全一致，向后兼容）。
+
+    - ledger：资料总索引台账（xlsx 或 csv），提供每份资料的 密级 / 状态 / 复核日期；
+    - alias_table：检索关键词别名表（xlsx 或 csv），把口语别名扩成库内标准词；
+    - security_max：密级上限（如「可共享」）；配置后超过上限或未登记的资料按
+      unlisted_security 办（默认 deny，宁严勿漏）。
+    """
+
+    ledger: Path | None = None
+    ledger_sheet: str = ""
+    alias_table: Path | None = None
+    alias_sheet: str = ""
+    security_max: str = ""
+    security_levels: tuple[str, ...] = ("可共享", "受控")
+    unlisted_security: str = "deny"
+    review_max_days: int = 365
+    columns: dict = field(default_factory=lambda: {
+        "path": "路径", "security": "密级", "status": "状态", "review": "复核日期"})
+    alias_columns: dict = field(default_factory=lambda: {
+        "id": "编号", "standard": "标准词",
+        "aliases": "别名/同义词（中文）", "other": "英文/缩写/符号写法"})
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.ledger or self.alias_table or self.security_max)
+
+
+@dataclass
 class ServerConfig:
     """服务总配置。"""
 
     name: str = "xy-bridge"
-    version: str = "1.0.2"
+    version: str = "1.1.0"
     instructions: str = ""
     sources: tuple[SourceConfig, ...] = ()
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
+    governance: GovernanceConfig = field(default_factory=GovernanceConfig)
     config_path: Path | None = None
 
     def source_by_id(self, sid: str) -> SourceConfig | None:
@@ -354,7 +384,7 @@ def build_config(raw: dict, config_path: Path | None = None) -> ServerConfig:
         raise ConfigError("server 段必须是映射")
 
     name = _as_str(server.get("name"), "server.name", "xy-bridge")
-    version = _as_str(server.get("version"), "server.version", "1.0.2")
+    version = _as_str(server.get("version"), "server.version", "1.1.0")
     instructions = _as_str(server.get("instructions"), "server.instructions")
 
     # ---- 数据源 ----
@@ -460,10 +490,62 @@ def build_config(raw: dict, config_path: Path | None = None) -> ServerConfig:
                 f"数据源 {s.id} 的路径「{s.path}」超出 security.roots 允许范围，"
                 f"请把它加入 roots 或收窄数据源路径")
 
+    # ---- 治理（全部可选）----
+    graw = raw.get("governance") or {}
+    if not isinstance(graw, dict):
+        raise ConfigError("governance 段必须是映射")
+    gov_defaults = GovernanceConfig()
+    columns = dict(gov_defaults.columns)
+    for k, v in (graw.get("columns") or {}).items():
+        if k not in columns:
+            raise ConfigError(f"governance.columns 不支持键「{k}」，可选：{' / '.join(columns)}")
+        columns[k] = _as_str(v, f"governance.columns.{k}")
+    alias_columns = dict(gov_defaults.alias_columns)
+    for k, v in (graw.get("alias_columns") or {}).items():
+        if k not in alias_columns:
+            raise ConfigError(f"governance.alias_columns 不支持键「{k}」，可选：{' / '.join(alias_columns)}")
+        alias_columns[k] = _as_str(v, f"governance.alias_columns.{k}")
+
+    def _gov_file(key: str) -> Path | None:
+        val = graw.get(key)
+        if val is None or str(val).strip() == "":
+            return None
+        p = _expand_cfg_path(val, config_path)
+        if p is None:
+            return None
+        if not p.exists():
+            raise ConfigError(f"governance.{key} 指向的文件不存在：{p}")
+        if not p.is_file():
+            raise ConfigError(f"governance.{key} 不是文件：{p}")
+        if not any(_is_within(p, r) for r in security.roots):
+            raise ConfigError(f"governance.{key} 的文件「{p}」超出 security.roots 允许范围")
+        return p
+
+    levels = _as_tuple(graw.get("security_levels"), "governance.security_levels") or gov_defaults.security_levels
+    security_max = _as_str(graw.get("security_max"), "governance.security_max").strip()
+    if security_max and security_max not in levels:
+        raise ConfigError(
+            f"governance.security_max「{security_max}」不在 security_levels（{' / '.join(levels)}）里")
+    unlisted = _as_str(graw.get("unlisted_security"), "governance.unlisted_security", "deny").strip().lower()
+    if unlisted not in ("allow", "deny"):
+        raise ConfigError(f"governance.unlisted_security 只能是 allow 或 deny，实际为「{unlisted}」")
+    governance = GovernanceConfig(
+        ledger=_gov_file("ledger"),
+        ledger_sheet=_as_str(graw.get("ledger_sheet"), "governance.ledger_sheet"),
+        alias_table=_gov_file("alias_table"),
+        alias_sheet=_as_str(graw.get("alias_sheet"), "governance.alias_sheet"),
+        security_max=security_max,
+        security_levels=levels,
+        unlisted_security=unlisted,
+        review_max_days=max(1, _as_int(graw.get("review_max_days"), "governance.review_max_days", 365)),
+        columns=columns,
+        alias_columns=alias_columns,
+    )
+
     return ServerConfig(
         name=name, version=version, instructions=instructions,
         sources=tuple(sources), retrieval=retrieval, security=security,
-        config_path=config_path,
+        governance=governance, config_path=config_path,
     )
 
 
